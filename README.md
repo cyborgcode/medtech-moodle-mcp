@@ -15,3 +15,5 @@ A read-only MCP server for MedTech Moodle (courses, materials, deadlines, assign
 
 ## Deploy
 The repo is linked to the Vercel project `medtech-moodle-mcp`, so every push to `main` deploys to production.
+
+Repository: https://github.com/cyborgcode/medtech-moodle-mcp
