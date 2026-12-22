@@ -2,3 +2,4 @@ mcp>=2.3,<3
 httpx>=0.27
 pypdf>=5
 tzdata
+vercel>=0.13,<1

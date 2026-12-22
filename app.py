@@ -1,11 +1,19 @@
 """MedTech Moodle MCP server for Claude connectors (claude.ai, Claude Duet), hosted on Vercel.
 
-Environment variables (set on Vercel; ../renew_token.py keeps them up to date):
-  MOODLE_TOKEN   Moodle mobile web service token.
+Environment variables (set on Vercel):
+  MOODLE_TOKEN   Moodle mobile web service token. Used until a token is saved through /renew.
+  BLOB_READ_WRITE_TOKEN
+                 Set by Vercel when a private Blob store is connected. The token saved
+                 through /renew lives there and takes precedence over MOODLE_TOKEN.
+  MOODLE_USERID  Optional. The Moodle user id that /renew accepts; otherwise the id of the
+                 account the current token belongs to.
   CONNECTOR_KEY  Secret that claude.ai sends as "Authorization: Bearer <key>".
                  Requests without it get 401; if it is unset, every request gets 503.
 
 The MCP endpoint is /mcp. GET / answers without a key and reveals nothing.
+GET /renew shows a Moodle login form; POST /renew gets a fresh Moodle token with those
+credentials and saves it, if it belongs to the same Moodle account. The password is only
+passed on to Moodle, never stored.
 GET /file/<name>?u=&e=&s= streams one Moodle file to whoever holds a link made by the
 get_file_link tool: the link is signed with a key derived from CONNECTOR_KEY, expires
 after an hour, and never contains the Moodle key.
@@ -13,7 +21,9 @@ after an hour, and never contains the Moodle key.
 import base64
 import hashlib
 import hmac
+import html
 import io
+import json
 import logging
 import os
 import time
@@ -27,12 +37,15 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from pypdf import PdfReader
+from vercel import blob
 
 SITE = "https://moodle.medtech.tn"
 API = f"{SITE}/webservice/rest/server.php"
 TZ = ZoneInfo(os.environ.get("MOODLE_TZ", "Africa/Tunis"))
 MAX_TEXT = 60_000  # characters of file text returned per call
 LINK_TTL = 3600    # seconds a download link from get_file_link stays valid
+TOKEN_BLOB = "moodle-token.json"  # where /renew saves the token, in the private Blob store
+TOKEN_CACHE = 60   # seconds an instance reuses the token it read from the Blob store
 
 # httpx logs each request URL at INFO, and Moodle file URLs carry the Moodle key.
 for _name in ("httpx", "httpcore"):
@@ -44,12 +57,44 @@ mcp = MCPServer(
                  "deadlines, assignments and grades. Times are in Tunisia time.",
 )
 _userid = None
+_saved = {"at": 0.0, "record": None}  # last read of TOKEN_BLOB
 
 
-def moodle_token():
-    token = os.environ.get("MOODLE_TOKEN", "").strip()
+def public_host():
+    return os.environ.get("PUBLIC_HOST") or os.environ.get("VERCEL_PROJECT_PRODUCTION_URL") \
+        or "medtech-moodle-mcp.vercel.app"
+
+
+async def saved_record():
+    """The token record saved by /renew ({token, userid, saved_at}), or None."""
+    if not os.environ.get("BLOB_READ_WRITE_TOKEN"):
+        return None
+    if time.time() - _saved["at"] < TOKEN_CACHE:
+        return _saved["record"]
+    try:
+        record = json.loads((await blob.get_blob(TOKEN_BLOB, access="private")).body)
+    except blob.BlobNotFoundError:
+        record = None
+    except Exception:  # storage trouble: fall back to MOODLE_TOKEN rather than fail
+        logging.exception("Couldn't read the saved Moodle token")
+        return _saved["record"]
+    _saved.update(at=time.time(), record=record)
+    return record
+
+
+async def current_token():
+    """The Moodle token to use: the one saved by /renew, else MOODLE_TOKEN; '' if none."""
+    record = await saved_record()
+    if record and record.get("token"):
+        return record["token"]
+    return os.environ.get("MOODLE_TOKEN", "").strip()
+
+
+async def moodle_token():
+    token = await current_token()
     if not token:
-        raise ToolError("The Moodle key (MOODLE_TOKEN) is not set on the server yet.")
+        raise ToolError(f"The server has no Moodle key yet. Open https://{public_host()}/renew "
+                        "and sign in with your Moodle account.")
     return token
 
 
@@ -74,13 +119,14 @@ async def fetch(method, url, **kwargs):
 
 async def call(function, **params):
     """Call a Moodle web service function and return its JSON result."""
-    data = {"wstoken": moodle_token(), "wsfunction": function,
+    data = {"wstoken": await moodle_token(), "wsfunction": function,
             "moodlewsrestformat": "json", **params}
     out = (await fetch("POST", API, data=data)).json()
     if isinstance(out, dict) and "exception" in out:
         if out.get("errorcode") in ("invalidtoken", "accessexception"):
-            raise ToolError("The Moodle key has expired or was revoked. On the laptop, run "
-                            "renew_token.py (with --login if it asks) to get a new one.")
+            raise ToolError(f"The Moodle key has expired or was revoked. Open "
+                            f"https://{public_host()}/renew and sign in with your Moodle "
+                            "account to get a new one.")
         raise ToolError(f"Moodle error ({out.get('errorcode')}): {out.get('message')}")
     return out
 
@@ -196,14 +242,12 @@ async def get_file_link(file_url: str) -> dict:
     browser, without signing in."""
     if not is_moodle_url(file_url):
         raise ToolError("Only https://moodle.medtech.tn file links can be shared.")
-    moodle_token()  # fail now, not when the link is opened, if the server has no key
+    await moodle_token()  # fail now, not when the link is opened, if the server has no key
     exp = int(time.time()) + LINK_TTL
     u = _b64(file_url.encode())
-    host = os.environ.get("PUBLIC_HOST") or os.environ.get("VERCEL_PROJECT_PRODUCTION_URL") \
-        or "medtech-moodle-mcp.vercel.app"
     name = file_name(file_url)
     return {"name": name,
-            "download_url": f"https://{host}/file/{quote(name)}?u={u}&e={exp}&s={_sign(u, exp)}",
+            "download_url": f"https://{public_host()}/file/{quote(name)}?u={u}&e={exp}&s={_sign(u, exp)}",
             "link_expires": when(exp)}
 
 
@@ -215,7 +259,7 @@ async def read_course_file(file_url: str) -> dict:
     if not is_moodle_url(file_url):
         raise ToolError("Only https://moodle.medtech.tn file links can be read.")
     sep = "&" if "?" in file_url else "?"
-    r = await fetch("GET", f"{file_url}{sep}token={moodle_token()}", timeout=120)
+    r = await fetch("GET", f"{file_url}{sep}token={await moodle_token()}", timeout=120)
     ctype = r.headers.get("content-type", "").split(";")[0].strip()
     if ctype == "application/json":
         raise ToolError(f"Moodle refused the file: {r.text[:200]}")
@@ -272,7 +316,7 @@ async def serve_file(scope, send):
         file_url = base64.urlsafe_b64decode(u + "=" * (-len(u) % 4)).decode()
     except ValueError:
         return await _plain(send, 403, "This link isn't valid.\n")
-    token = os.environ.get("MOODLE_TOKEN", "").strip()
+    token = await current_token()
     if not is_moodle_url(file_url) or not token:
         return await _plain(send, 403, "This link isn't valid.\n")
     sep = "&" if "?" in file_url else "?"
@@ -307,6 +351,137 @@ async def serve_file(scope, send):
         return await _plain(send, 502, "Moodle didn't answer in time.\n")
 
 
+RENEW_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Renew Moodle key</title>
+<style>
+body{{font:16px/1.5 system-ui,sans-serif;max-width:26rem;margin:3rem auto;padding:0 1rem;color:#1a1a1a}}
+h1{{font-size:1.4rem}} label{{display:block;margin-top:1rem;font-weight:600}}
+input{{width:100%;box-sizing:border-box;padding:.6rem;font-size:1rem;margin-top:.25rem;
+border:1px solid #bbb;border-radius:6px}}
+button{{margin-top:1.5rem;width:100%;padding:.7rem;font-size:1rem;border:0;border-radius:6px;
+background:#1d4f91;color:#fff}}
+.msg{{padding:.75rem 1rem;border-radius:6px;margin:1rem 0}} .ok{{background:#e5f4e8}}
+.err{{background:#fbe9e9}} small{{color:#555}}
+</style></head><body>
+<h1>Renew the Moodle key</h1>
+{message}
+<form method="post" action="/renew">
+<label>Moodle username<input name="username" autocomplete="username" required></label>
+<label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+<button type="submit">Sign in and renew</button>
+</form>
+<p><small>Your password goes only to moodle.medtech.tn and isn't stored. Only a key for the
+same Moodle account as before is accepted. Moodle gives a new key only once the old one has
+expired or was deleted under Preferences &rarr; Security keys.</small></p>
+</body></html>
+"""
+
+
+async def _html(send, status, message="", ok=False):
+    box = f'<p class="msg {"ok" if ok else "err"}">{html.escape(message)}</p>' if message else ""
+    body = RENEW_PAGE.format(message=box).encode()
+    await send({"type": "http.response.start", "status": status,
+                "headers": [(b"content-type", b"text/html; charset=utf-8"),
+                            (b"content-length", str(len(body)).encode()),
+                            (b"cache-control", b"no-store"),
+                            (b"x-frame-options", b"DENY"),
+                            (b"referrer-policy", b"no-referrer"),
+                            (b"content-security-policy",
+                             b"default-src 'none'; style-src 'unsafe-inline'; "
+                             b"form-action 'self'; frame-ancestors 'none'")]})
+    await send({"type": "http.response.body", "body": body})
+
+
+async def _site_userid(token):
+    """Moodle user id a token belongs to, or None if Moodle doesn't accept it."""
+    try:
+        r = await fetch("POST", API, data={"wstoken": token, "moodlewsrestformat": "json",
+                                           "wsfunction": "core_webservice_get_site_info"})
+        return r.json().get("userid")
+    except (ToolError, ValueError, AttributeError):
+        return None
+
+
+async def _expected_userid():
+    """The Moodle account /renew may save a key for, or None if it can't be told."""
+    if os.environ.get("MOODLE_USERID", "").strip().isdigit():
+        return int(os.environ["MOODLE_USERID"])
+    record = await saved_record()
+    if record and record.get("userid"):
+        return record["userid"]
+    token = await current_token()
+    return await _site_userid(token) if token else None
+
+
+async def renew(scope, receive, send):
+    """GET: the login form. POST: get a new Moodle key with those credentials and save it."""
+    if scope["method"] in ("GET", "HEAD"):
+        return await _html(send, 200)
+    if scope["method"] != "POST":
+        return await _plain(send, 405, "Method not allowed.\n")
+    if not os.environ.get("BLOB_READ_WRITE_TOKEN"):
+        return await _html(send, 503, "The server has no storage for the key yet "
+                                      "(connect a private Blob store to the Vercel project).")
+    body = b""
+    while True:
+        message = await receive()
+        body += message.get("body", b"")
+        if len(body) > 10_000:
+            return await _plain(send, 413, "Too much data.\n")
+        if not message.get("more_body"):
+            break
+    form = parse_qs(body.decode("utf-8", "replace"))
+    username = form.get("username", [""])[0].strip()
+    password = form.get("password", [""])[0]
+    if not username or not password:
+        return await _html(send, 400, "Enter your Moodle username and password.")
+
+    try:
+        r = await fetch("POST", f"{SITE}/login/token.php",
+                        data={"username": username, "password": password,
+                              "service": "moodle_mobile_app"})
+        out = r.json()
+    except ToolError as e:
+        return await _html(send, 502, str(e))
+    except ValueError:
+        return await _html(send, 502, "Moodle sent an answer this page doesn't understand.")
+    token = (out.get("token") or "").strip() if isinstance(out, dict) else ""
+    if not token:
+        reason = out.get("error") if isinstance(out, dict) else None
+        return await _html(send, 401, f"Moodle didn't accept the login: {reason or 'no key given'}. "
+                                      "If you sign in to Moodle with Microsoft, this page "
+                                      "can't be used yet.")
+
+    new_userid = await _site_userid(token)
+    if new_userid is None:
+        return await _html(send, 502, "Moodle gave a key but then didn't accept it. Try again.")
+    expected = await _expected_userid()
+    if expected is None:
+        return await _html(send, 409, "The server can't tell which Moodle account it belongs "
+                                      "to. Set MOODLE_USERID on Vercel, then try again.")
+    if new_userid != expected:
+        return await _html(send, 403, "That's a different Moodle account from the one this "
+                                      "server is set up for. Nothing was changed.")
+
+    record = {"token": token, "userid": new_userid, "saved_at": int(time.time())}
+    try:
+        await blob.put_blob(TOKEN_BLOB, json.dumps(record).encode(), access="private",
+                            content_type="application/json", allow_overwrite=True,
+                            cache_control_max_age=60)
+    except Exception:
+        logging.exception("Couldn't save the Moodle token")
+        return await _html(send, 502, "Moodle gave a new key but the server couldn't save it. "
+                                      "Try again in a minute.")
+    global _userid
+    _saved.update(at=time.time(), record=record)
+    _userid = new_userid
+    return await _html(send, 200, f"Done. The new key was saved on {when(record['saved_at'])} "
+                                  "and is used right away.", ok=True)
+
+
 async def app(scope, receive, send):
     """ASGI entrypoint: a key check in front of the MCP app."""
     if scope["type"] != "http":  # lifespan events go straight to the MCP app
@@ -315,6 +490,8 @@ async def app(scope, receive, send):
         return await _plain(send, 200, "MedTech Moodle MCP server. Connect to /mcp.\n")
     if scope["path"].startswith("/file/"):
         return await serve_file(scope, send)
+    if scope["path"] in ("/renew", "/renew/"):
+        return await renew(scope, receive, send)
     expected = os.environ.get("CONNECTOR_KEY", "").strip()
     if not expected:
         return await _plain(send, 503, "Server is not configured (CONNECTOR_KEY missing).\n")
