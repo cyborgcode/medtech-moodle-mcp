@@ -2,7 +2,7 @@
 
 Environment variables (set on Vercel):
   MOODLE_TOKEN   Moodle mobile web service token. Used until a token is saved through /renew.
-  BLOB_READ_WRITE_TOKEN
+  BLOB_STORE_ID / BLOB_READ_WRITE_TOKEN
                  Set by Vercel when a private Blob store is connected. The token saved
                  through /renew lives there and takes precedence over MOODLE_TOKEN.
   MOODLE_USERID  Optional. The Moodle user id that /renew accepts; otherwise the id of the
@@ -11,9 +11,10 @@ Environment variables (set on Vercel):
                  Requests without it get 401; if it is unset, every request gets 503.
 
 The MCP endpoint is /mcp. GET / answers without a key and reveals nothing.
-GET /renew shows a Moodle login form; POST /renew gets a fresh Moodle token with those
-credentials and saves it, if it belongs to the same Moodle account. The password is only
-passed on to Moodle, never stored.
+GET /renew links to Moodle's own app sign-in (tool/mobile/launch.php), which works with any
+login the school uses, OpenID Connect included, and ends in a <scheme>://token=... link.
+POST /renew takes that link and saves its token, if it belongs to the same Moodle account.
+No password ever reaches this server.
 GET /file/<name>?u=&e=&s= streams one Moodle file to whoever holds a link made by the
 get_file_link tool: the link is signed with a key derived from CONNECTOR_KEY, expires
 after an hour, and never contains the Moodle key.
@@ -26,6 +27,8 @@ import io
 import json
 import logging
 import os
+import re
+import secrets
 import time
 from datetime import datetime
 from pathlib import PurePosixPath
@@ -38,6 +41,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from pypdf import PdfReader
 from vercel import blob
+from vercel.headers import headers_from_asgi_scope, set_headers
 
 SITE = "https://moodle.medtech.tn"
 API = f"{SITE}/webservice/rest/server.php"
@@ -65,9 +69,13 @@ def public_host():
         or "medtech-moodle-mcp.vercel.app"
 
 
+def has_storage():
+    return bool(os.environ.get("BLOB_STORE_ID") or os.environ.get("BLOB_READ_WRITE_TOKEN"))
+
+
 async def saved_record():
     """The token record saved by /renew ({token, userid, saved_at}), or None."""
-    if not os.environ.get("BLOB_READ_WRITE_TOKEN"):
+    if not has_storage():
         return None
     if time.time() - _saved["at"] < TOKEN_CACHE:
         return _saved["record"]
@@ -351,38 +359,74 @@ async def serve_file(scope, send):
         return await _plain(send, 502, "Moodle didn't answer in time.\n")
 
 
-RENEW_PAGE = """<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex">
-<title>Renew Moodle key</title>
-<style>
-body{{font:16px/1.5 system-ui,sans-serif;max-width:26rem;margin:3rem auto;padding:0 1rem;color:#1a1a1a}}
-h1{{font-size:1.4rem}} label{{display:block;margin-top:1rem;font-weight:600}}
-input{{width:100%;box-sizing:border-box;padding:.6rem;font-size:1rem;margin-top:.25rem;
-border:1px solid #bbb;border-radius:6px}}
-button{{margin-top:1.5rem;width:100%;padding:.7rem;font-size:1rem;border:0;border-radius:6px;
-background:#1d4f91;color:#fff}}
-.msg{{padding:.75rem 1rem;border-radius:6px;margin:1rem 0}} .ok{{background:#e5f4e8}}
-.err{{background:#fbe9e9}} small{{color:#555}}
-</style></head><body>
-<h1>Renew the Moodle key</h1>
-{message}
-<form method="post" action="/renew">
-<label>Moodle username<input name="username" autocomplete="username" required></label>
-<label>Password<input name="password" type="password" autocomplete="current-password" required></label>
-<button type="submit">Sign in and renew</button>
-</form>
-<p><small>Your password goes only to moodle.medtech.tn and isn't stored. Only a key for the
-same Moodle account as before is accepted. Moodle gives a new key only once the old one has
-expired or was deleted under Preferences &rarr; Security keys.</small></p>
-</body></html>
+KEY_SCHEME = "web+moodlekey"  # a scheme browsers let this site register for, see RENEW_SCRIPT
+
+# The key arrives after the "#", which browsers never send to a server, so it stays out of
+# request logs; the script then submits it in the form body.
+RENEW_SCRIPT = """
+const setup = document.getElementById("setup"), field = document.getElementById("link");
+if (location.hash.length > 1) {
+  const link = decodeURIComponent(location.hash.slice(1));
+  history.replaceState(null, "", "/renew");
+  field.value = link;
+  field.form.submit();
+} else if (navigator.registerProtocolHandler) {
+  document.getElementById("auto").hidden = false;
+  setup.addEventListener("click", () => {
+    navigator.registerProtocolHandler("web+moodlekey", location.origin + "/renew#%s");
+  });
+}
 """
+_SCRIPT_HASH = base64.b64encode(hashlib.sha256(RENEW_SCRIPT.encode()).digest())
+
+RENEW_STYLE = """
+body{font:16px/1.5 system-ui,sans-serif;max-width:28rem;margin:2rem auto;padding:0 1rem;color:#1a1a1a}
+h1{font-size:1.4rem} h2{font-size:1.1rem;margin-top:2rem}
+textarea{width:100%;box-sizing:border-box;padding:.6rem;font-size:1rem;border:1px solid #bbb;
+border-radius:6px}
+button,.button{display:block;box-sizing:border-box;margin:.75rem 0;width:100%;padding:.7rem;
+font:inherit;text-align:center;text-decoration:none;border:0;border-radius:6px;
+background:#1d4f91;color:#fff}
+.msg{padding:.75rem 1rem;border-radius:6px} .ok{background:#e5f4e8} .err{background:#fbe9e9}
+small{color:#555}
+"""
+
+
+def launch_url(scheme):
+    return (f"{SITE}/admin/tool/mobile/launch.php?service=moodle_mobile_app"
+            f"&passport={secrets.randbelow(10**9)}&urlscheme={quote(scheme)}")
 
 
 async def _html(send, status, message="", ok=False):
     box = f'<p class="msg {"ok" if ok else "err"}">{html.escape(message)}</p>' if message else ""
-    body = RENEW_PAGE.format(message=box).encode()
+    body = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Renew Moodle key</title>
+<style>{RENEW_STYLE}</style></head><body>
+<h1>Renew the Moodle key</h1>
+{box}
+<section id="auto" hidden>
+<h2>On a computer</h2>
+<p>First time in this browser: press the button and choose Allow.</p>
+<button type="button" id="setup">1. Let this page receive the key</button>
+<a class="button" href="{html.escape(launch_url(KEY_SCHEME))}">2. Sign in to Moodle</a>
+</section>
+<h2>By pasting the link</h2>
+<p><a href="{html.escape(launch_url("moodlemobile"))}">Sign in to Moodle</a>, copy the link that
+starts with <code>moodlemobile://token=</code>, and paste it here.</p>
+<form method="post" action="/renew">
+<textarea id="link" name="link" rows="3" aria-label="Link from Moodle" autocomplete="off"
+spellcheck="false" autocapitalize="off" required></textarea>
+<button type="submit">Save key</button>
+</form>
+<p><small>You sign in on the school's own page; this site never sees your password. Only a key
+for the same Moodle account as before is accepted. Don't share the link: it contains the key.
+</small></p>
+<script>{RENEW_SCRIPT}</script>
+</body></html>
+""".encode()
     await send({"type": "http.response.start", "status": status,
                 "headers": [(b"content-type", b"text/html; charset=utf-8"),
                             (b"content-length", str(len(body)).encode()),
@@ -391,8 +435,25 @@ async def _html(send, status, message="", ok=False):
                             (b"referrer-policy", b"no-referrer"),
                             (b"content-security-policy",
                              b"default-src 'none'; style-src 'unsafe-inline'; "
+                             b"script-src 'sha256-" + _SCRIPT_HASH + b"'; base-uri 'none'; "
                              b"form-action 'self'; frame-ancestors 'none'")]})
     await send({"type": "http.response.body", "body": body})
+
+
+def token_from_link(link):
+    """The Moodle token in a <scheme>://token=<base64> link, or None. The base64 part is
+    signature:::token or signature:::token:::private token."""
+    found = re.search(r"token=([A-Za-z0-9+/_=-]+)", unquote(link))
+    if not found:
+        return None
+    data = found.group(1).rstrip("=").replace("-", "+").replace("_", "/")
+    try:
+        parts = base64.b64decode(data + "=" * (-len(data) % 4)).decode("ascii").split(":::")
+    except ValueError:
+        return None
+    if len(parts) < 2 or not re.fullmatch(r"[A-Za-z0-9]{16,128}", parts[1]):
+        return None
+    return parts[1]
 
 
 async def _site_userid(token):
@@ -417,12 +478,12 @@ async def _expected_userid():
 
 
 async def renew(scope, receive, send):
-    """GET: the login form. POST: get a new Moodle key with those credentials and save it."""
+    """GET: the page. POST: save the key in the link that Moodle's app sign-in produced."""
     if scope["method"] in ("GET", "HEAD"):
         return await _html(send, 200)
     if scope["method"] != "POST":
         return await _plain(send, 405, "Method not allowed.\n")
-    if not os.environ.get("BLOB_READ_WRITE_TOKEN"):
+    if not has_storage():
         return await _html(send, 503, "The server has no storage for the key yet "
                                       "(connect a private Blob store to the Vercel project).")
     body = b""
@@ -433,31 +494,15 @@ async def renew(scope, receive, send):
             return await _plain(send, 413, "Too much data.\n")
         if not message.get("more_body"):
             break
-    form = parse_qs(body.decode("utf-8", "replace"))
-    username = form.get("username", [""])[0].strip()
-    password = form.get("password", [""])[0]
-    if not username or not password:
-        return await _html(send, 400, "Enter your Moodle username and password.")
-
-    try:
-        r = await fetch("POST", f"{SITE}/login/token.php",
-                        data={"username": username, "password": password,
-                              "service": "moodle_mobile_app"})
-        out = r.json()
-    except ToolError as e:
-        return await _html(send, 502, str(e))
-    except ValueError:
-        return await _html(send, 502, "Moodle sent an answer this page doesn't understand.")
-    token = (out.get("token") or "").strip() if isinstance(out, dict) else ""
+    link = parse_qs(body.decode("utf-8", "replace")).get("link", [""])[0]
+    token = token_from_link(link)
     if not token:
-        reason = out.get("error") if isinstance(out, dict) else None
-        return await _html(send, 401, f"Moodle didn't accept the login: {reason or 'no key given'}. "
-                                      "If you sign in to Moodle with Microsoft, this page "
-                                      "can't be used yet.")
+        return await _html(send, 400, "That isn't a Moodle key link. It should start with "
+                                      "moodlemobile://token= and be copied in full.")
 
     new_userid = await _site_userid(token)
     if new_userid is None:
-        return await _html(send, 502, "Moodle gave a key but then didn't accept it. Try again.")
+        return await _html(send, 502, "Moodle didn't accept that key, or couldn't be reached. Sign in again for a new link.")
     expected = await _expected_userid()
     if expected is None:
         return await _html(send, 409, "The server can't tell which Moodle account it belongs "
@@ -473,12 +518,12 @@ async def renew(scope, receive, send):
                             cache_control_max_age=60)
     except Exception:
         logging.exception("Couldn't save the Moodle token")
-        return await _html(send, 502, "Moodle gave a new key but the server couldn't save it. "
+        return await _html(send, 502, "The key is good but the server couldn't save it. "
                                       "Try again in a minute.")
     global _userid
     _saved.update(at=time.time(), record=record)
     _userid = new_userid
-    return await _html(send, 200, f"Done. The new key was saved on {when(record['saved_at'])} "
+    return await _html(send, 200, f"Done. The key was saved on {when(record['saved_at'])} "
                                   "and is used right away.", ok=True)
 
 
@@ -486,6 +531,7 @@ async def app(scope, receive, send):
     """ASGI entrypoint: a key check in front of the MCP app."""
     if scope["type"] != "http":  # lifespan events go straight to the MCP app
         return await _mcp_app(scope, receive, send)
+    set_headers(headers_from_asgi_scope(scope))  # Blob storage credentials come in a header
     if scope["path"] in ("/", "/health"):
         return await _plain(send, 200, "MedTech Moodle MCP server. Connect to /mcp.\n")
     if scope["path"].startswith("/file/"):
