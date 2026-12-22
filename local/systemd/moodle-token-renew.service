@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the MedTech Moodle key and renew it if it stopped working
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Change the script path to where your copy of renew_token.py is.
+ExecStart=%h/.local/bin/uv run --quiet --with httpx --with playwright %h/medtech-moodle-mcp/local/renew_token.py

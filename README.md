@@ -16,6 +16,12 @@ A read-only MCP server for MedTech Moodle (courses, materials, deadlines, assign
 - `MOODLE_TZ` (optional): defaults to `Africa/Tunis`
 - `PUBLIC_HOST` (optional): host used in download links
 
+## Local tools (`local/`)
+Not deployed: `.vercelignore` keeps this folder out of Vercel.
+- `moodle_mcp.py`: the same Moodle tools as a local stdio MCP server for Claude Code, with `download_file` saving course files to disk. It reads the Moodle key from `~/.config/moodle-mcp/moodle-token`, else `MOODLE_TOKEN`.
+- `renew_token.py`: checks the Moodle key every run and gets a new one through Moodle's app sign-in in a browser profile that stays signed in (Playwright). `--login` opens a visible browser the first time; `--push` sends the key to Vercel as `MOODLE_TOKEN` (the server only uses it when no key was saved through `/renew`); `--new-connector-key` makes a new `CONNECTOR_KEY`. Run it with `uv run --with httpx --with playwright local/renew_token.py`.
+- `systemd/`: a user timer that runs `renew_token.py` every hour. Copy both files to `~/.config/systemd/user/`, fix the script path in the service, then `systemctl --user enable --now moodle-token-renew.timer`.
+
 ## Deploy
 The repo is linked to the Vercel project `medtech-moodle-mcp`, so every push to `main` deploys to production.
 
